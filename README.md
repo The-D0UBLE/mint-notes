@@ -15,4 +15,4 @@ The preview (`ctrl+shift+v`) shows pictures next to the note, svg included.
 ## Licence
 
 MIT, see `LICENSE`. The bundled JetBrains Mono Nerd Font in `assets/` has its own licence
-(SIL Open Font License 1.1, see https://github.com/ryanoasis/nerd-fonts).
+(SIL Open Font License 1.1, see `assets/OFL.txt`).

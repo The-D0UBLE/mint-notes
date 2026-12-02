@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1 - 2026-12-02
+
+- licence text of the bundled font added (`assets/OFL.txt`)
+
 ## 1.0.0 - 2026-12-02
 
 - the preview shows pictures: png, jpg, gif, bmp, webp and svg, as `![](pic.png)` or `![[pic.png]]`, looked up next to the note
