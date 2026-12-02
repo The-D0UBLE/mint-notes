@@ -19,6 +19,37 @@ pub struct Palette {
     pub sel: usize,
 }
 
+pub enum AskKind {
+    NewNote,
+    NewFolder,
+    Rename,
+    MoveTo,
+    /// Right-dragged onto another folder, `input` is that folder.
+    Drop,
+    Delete,
+}
+
+/// A question from the graph. `key` is the note, or (web, directory) for the two new ones.
+pub struct Ask {
+    pub kind: AskKind,
+    pub key: Key,
+    pub input: String,
+    /// Graph spot a new note lands on.
+    pub at: [f32; 2],
+}
+
+/// What was under the pointer on a right click.
+pub struct Menu {
+    pub note: Option<Key>,
+    pub web: usize,
+    pub dir: String,
+    pub at: [f32; 2],
+}
+
+fn same(a: &Key, b: &Key) -> bool {
+    a.0 == b.0 && a.1.to_lowercase() == b.1.to_lowercase()
+}
+
 pub struct App {
     pub vault: Vault,
     pub layout: Layout,
@@ -34,6 +65,8 @@ pub struct App {
     pub preview: bool,
     pub full_graph: bool,
     pub palette: Option<Palette>,
+    pub ask: Option<Ask>,
+    pub menu: Option<Menu>,
     pub msg: String,
     /// folders.txt paths that don't exist, shown all session.
     pub warn: String,
@@ -49,6 +82,8 @@ pub struct App {
     pub fit: bool,
     /// Some(Some(node)) drags a node, Some(None) pans.
     pub drag: Option<Option<usize>>,
+    /// Where a note picked up with the right button came from.
+    pub carry: Option<[f32; 2]>,
     pub opaque: bool,
     /// (our window, terminal), terminal gets hidden once our window is on screen.
     swap: Option<(isize, isize)>,
@@ -77,6 +112,8 @@ impl App {
             preview: false,
             full_graph: false,
             palette: None,
+            ask: None,
+            menu: None,
             msg: String::new(),
             warn,
             save_err: None,
@@ -89,6 +126,7 @@ impl App {
             follow: true,
             fit: several,
             drag: None,
+            carry: None,
             opaque,
             swap: None,
         };
@@ -202,6 +240,14 @@ impl App {
         }
     }
 
+    /// Re-reads the folders and lays the graph out from scratch.
+    pub fn refresh(&mut self) {
+        self.rescan();
+        self.layout = layout_for(&self.vault);
+        self.fit = self.vault.folders.len() > 1;
+        self.follow = !self.fit;
+    }
+
     pub fn back(&mut self) {
         if let Some(k) = self.history.pop() {
             self.go(k, false);
@@ -240,6 +286,100 @@ impl App {
         // new notes go to folder 0: the home folder, or the one folder that was given
         if let Some(k) = self.vault.resolve(&(0, String::new()), &Link::Wiki(name)) {
             self.go(k, true);
+        }
+    }
+
+    /// Enter in a graph question.
+    pub fn answer(&mut self, a: Ask) {
+        let input = a.input.trim().replace('\\', "/");
+        let input = input.trim_matches('/');
+        let name = input.strip_suffix(".md").unwrap_or(input);
+        let under = |dir: &str, name: &str| if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+        let (dir, file) = a.key.1.rsplit_once('/').unwrap_or(("", &a.key.1));
+        match a.kind {
+            AskKind::NewNote | AskKind::NewFolder | AskKind::Rename if !vault::valid_name(name) => {
+                self.msg = format!("invalid name: {name}");
+            }
+            AskKind::NewNote => self.create((a.key.0, under(&a.key.1, &format!("{name}.md"))), a.at),
+            // a folder only shows in the graph once it holds a note, so it starts with one
+            AskKind::NewFolder => self.create((a.key.0, under(&under(&a.key.1, name), &format!("{name}.md"))), a.at),
+            AskKind::Rename => self.move_note(&a.key, under(dir, &format!("{name}.md")), None),
+            AskKind::MoveTo => self.move_note(&a.key, under(input, file), None),
+            AskKind::Drop => self.move_note(&a.key, under(input, file), Some(a.at)),
+            AskKind::Delete => self.delete(&a.key),
+        }
+    }
+
+    fn create(&mut self, key: Key, at: [f32; 2]) {
+        self.save();
+        match self.vault.path_for(&key) {
+            Ok(p) if !p.exists() => {
+                let name = p.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+                if let Err(e) = p.parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| fs::write(&p, vault::template(&name))) {
+                    self.msg = format!("could not create {}: {e}", key.1);
+                    return;
+                }
+                self.rescan();
+                if let Some(i) = self.vault.find(&key) {
+                    self.layout.pos[i] = at;
+                }
+                self.layout.reheat(1.0); // the folders shift around, let everything settle again
+            }
+            Ok(_) => {} // already there: just open it
+            Err(e) => {
+                self.msg = e;
+                return;
+            }
+        }
+        self.preview = false;
+        self.go(key, true);
+    }
+
+    /// `at`: where it was dropped, otherwise it keeps its spot.
+    fn move_note(&mut self, key: &Key, to: String, at: Option<[f32; 2]>) {
+        self.save();
+        self.rescan(); // links are rewritten from the vault's text, it has to match the disk
+        if self.buf != self.saved {
+            self.msg = "the open note has unsaved changes (see the error), not moving anything".into();
+            return;
+        }
+        let at = at.or_else(|| self.vault.find(key).map(|i| self.layout.pos[i]));
+        let warn = match self.vault.move_note(key, &to) {
+            Ok(w) => w,
+            Err(e) => {
+                self.msg = e;
+                return;
+            }
+        };
+        let new = (key.0, to);
+        for h in self.history.iter_mut().filter(|h| same(h, key)) {
+            *h = new.clone();
+        }
+        if same(&self.key, key) {
+            self.key = new.clone();
+        }
+        self.rescan();
+        if let (Some(i), Some(at)) = (self.vault.find(&new), at) {
+            self.layout.pos[i] = at;
+        }
+        self.layout.reheat(1.0);
+        self.msg = warn.unwrap_or_default();
+    }
+
+    fn delete(&mut self, key: &Key) {
+        self.save();
+        let Some(p) = self.vault.find(key).and_then(|i| self.vault.notes[i].path.clone()) else { return };
+        if let Err(e) = vault::recycle(&p) {
+            self.msg = e;
+            return;
+        }
+        self.history.retain(|h| !same(h, key));
+        let open = same(&self.key, key);
+        self.rescan();
+        self.layout.reheat(1.0);
+        if open {
+            let next = self.vault.notes.iter().find(|n| !n.ghost()).map_or((0, "welcome.md".to_string()), |n| n.key());
+            self.go(next, false);
         }
     }
 

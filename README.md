@@ -6,6 +6,9 @@ Small markdown notes app with a Foam style graph, Rust + egui. Windows only.
 
 Run `notes` from a terminal: it takes the place of the terminal window and gives it back on exit.
 
+In the graph: double click empty space for a new note, right click for new folder / rename / move / delete,
+drag a note with the right button onto another folder to move it. Renames and moves fix the links, deletes go to the recycle bin.
+
 ## Licence
 
 MIT, see `LICENSE`. The bundled JetBrains Mono Nerd Font in `assets/` has its own licence

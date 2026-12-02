@@ -253,6 +253,26 @@ impl Layout {
         self.alpha += (target - self.alpha) * ALPHA_DECAY;
     }
 
+    /// Path of a directory inside its web, "" for the root.
+    pub fn path(&self, d: usize) -> String {
+        let mut names: Vec<&str> = std::iter::successors(Some(d), |&x| self.dirs[x].parent).map(|x| self.dirs[x].name.as_str()).filter(|n| !n.is_empty()).collect();
+        names.reverse();
+        names.join("/")
+    }
+
+    /// Innermost bubble around `p`.
+    pub fn dir_at(&self, p: [f32; 2]) -> Option<usize> {
+        let hulls = self.hulls();
+        // parents sort before children, so the last hit is the deepest
+        (0..self.dirs.len()).rev().find(|&d| inside(&bubble(&hulls[d], self.dirs[d].pad), p))
+    }
+
+    /// For a click outside every bubble.
+    pub fn nearest_web(&self, p: [f32; 2]) -> usize {
+        let d = |w: usize| (self.centre[w][0] - p[0]).hypot(self.centre[w][1] - p[1]);
+        (0..self.centre.len()).filter(|&w| self.half[w][0] > 0.0).min_by(|&a, &b| d(a).total_cmp(&d(b))).unwrap_or(0)
+    }
+
     /// Per directory, subdirectory notes included.
     pub fn hulls(&self) -> Vec<Vec<[f32; 2]>> {
         let mut pts: Vec<Vec<[f32; 2]>> = self.members.iter().map(|m| m.iter().map(|&i| self.pos[i]).collect()).collect();
@@ -266,6 +286,15 @@ impl Layout {
         }
         out
     }
+}
+
+/// Convex polygon, either winding.
+fn inside(poly: &[[f32; 2]], p: [f32; 2]) -> bool {
+    let side = |i: usize| {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    };
+    poly.len() >= 3 && ((0..poly.len()).all(|i| side(i) >= 0.0) || (0..poly.len()).all(|i| side(i) <= 0.0))
 }
 
 fn norm(a: usize, b: usize) -> (usize, usize) {
@@ -430,6 +459,23 @@ mod tests {
         let mut again = Layout::new(nodes, vec![]);
         settle(&mut again);
         assert_eq!(l.pos, again.pos, "deterministic");
+    }
+
+    #[test]
+    fn folder_under_a_point() {
+        let mut nodes = vec![(0, String::new()); 4];
+        nodes.extend(std::iter::repeat_n((0, "docs".to_string()), 4));
+        nodes.extend(std::iter::repeat_n((0, "docs/api".to_string()), 4));
+        nodes.push((1, String::new()));
+        let mut l = Layout::new(nodes, vec![]);
+        settle(&mut l);
+        let (root, docs, api) = (l.dir[0], l.dir[4], l.dir[8]);
+        assert_eq!((l.path(root), l.path(docs), l.path(api)), (String::new(), "docs".into(), "docs/api".into()));
+        assert_eq!(l.dir_at(l.pos[9]), Some(api), "innermost bubble wins");
+        assert_eq!(l.dir_at(l.pos[5]), Some(docs));
+        assert_eq!(l.dir_at(l.pos[0]), Some(root));
+        assert_eq!(l.dir_at([1e6, 1e6]), None);
+        assert_eq!(l.nearest_web(l.pos[12]), 1);
     }
 
     #[test]

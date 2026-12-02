@@ -95,6 +95,10 @@ one per line, optionally as `label = path`. Each shows as its own web.
 - `Ctrl+P` find a note, `Ctrl+N` new note
 - `Ctrl+G` graph full window; in the graph click a note to open it,
   drag notes around, scroll to zoom, drag the background to pan
+- in the graph: double click empty space for a new note there, right click
+  for a new folder or to rename / move / delete a note, drag a note with
+  the right button onto another folder to move it
+- `R` (click the graph first) or `Ctrl+R` lays the graph out again
 - `Ctrl+C` quit (with text selected in the editor it copies instead)
 ";
 
@@ -204,6 +208,121 @@ impl Vault {
             return Err(format!("invalid note name: {}", key.1));
         }
         Ok(self.folders[key.0].dir.join(key.1.replace('/', std::path::MAIN_SEPARATOR_STR)))
+    }
+
+    /// Moves or renames a note inside its folder and fixes the links that break.
+    /// Err: nothing happened. Ok(Some(..)): moved, but a link update failed.
+    pub fn move_note(&self, key: &Key, to: &str) -> Result<Option<String>, String> {
+        let i = self.find(key).filter(|&i| !self.notes[i].ghost()).ok_or("that note has no file")?;
+        let n = &self.notes[i];
+        if to == n.rel {
+            return Ok(None);
+        }
+        if !to.split('/').all(valid_name) {
+            return Err(format!("invalid name: {to}"));
+        }
+        let from = n.path.clone().unwrap();
+        let dest = self.folders[n.folder].dir.join(to.replace('/', std::path::MAIN_SEPARATOR_STR));
+        // a case-only rename "exists" on windows
+        if dest.exists() && to.to_lowercase() != n.rel.to_lowercase() {
+            return Err(format!("{to} already exists"));
+        }
+        let edits = self.relink(i, to);
+        dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| fs::rename(&from, &dest)).map_err(|e| format!("could not move {}: {e}", n.rel))?;
+        let mut failed = vec![];
+        for (j, text) in edits {
+            let p = if j == i { dest.clone() } else { self.notes[j].path.clone().unwrap() };
+            if fs::write(&p, encode(&text, self.notes[j].fmt)).is_err() {
+                failed.push(self.notes[j].rel.clone());
+            }
+        }
+        Ok((!failed.is_empty()).then(|| format!("moved, but links not updated in: {}", failed.join(", "))))
+    }
+
+    /// New text for every note whose links stop pointing at the right file once note `i` is at `to`.
+    fn relink(&self, i: usize, to: &str) -> Vec<(usize, String)> {
+        let new_stem = stem(to);
+        let mut out = vec![];
+        for (j, n) in self.notes.iter().enumerate() {
+            if n.folder != self.notes[i].folder || n.ghost() || n.fmt.readonly {
+                continue;
+            }
+            let from_old = n.key();
+            let from_new = if j == i { to } else { n.rel.as_str() };
+            let mut text = String::with_capacity(n.text.len());
+            let mut fenced = false;
+            for line in n.text.split_inclusive('\n') {
+                if is_fence(line) {
+                    fenced = !fenced;
+                }
+                let mut last = 0;
+                for (link, _, r) in if fenced || is_fence(line) { vec![] } else { links_in(line) } {
+                    let Some(t) = self.resolve(&from_old, &link) else { continue };
+                    let hits = self.find(&t) == Some(i);
+                    let want = if hits { to } else { t.1.as_str() };
+                    let new = match &link {
+                        Link::Wiki(name) => (hits && name.to_lowercase() != new_stem.to_lowercase()).then(|| new_stem.clone()),
+                        Link::Rel(p) => {
+                            let stays = join(from_new, p).is_some_and(|x| x.to_lowercase() == want.to_lowercase());
+                            (!stays).then(|| if p.starts_with('/') { format!("/{want}") } else { relative(from_new, want) })
+                        }
+                    };
+                    if let Some(new) = new {
+                        text.push_str(&line[last..r.start]);
+                        text.push_str(&retarget(&line[r.clone()], &new));
+                        last = r.end;
+                    }
+                }
+                text.push_str(&line[last..]);
+            }
+            if text != n.text {
+                out.push((j, text));
+            }
+        }
+        out
+    }
+}
+
+/// Path from the file `from` to `target`, both inside the same folder.
+fn relative(from: &str, target: &str) -> String {
+    let mut dir: Vec<&str> = from.split('/').collect();
+    dir.pop();
+    let t: Vec<&str> = target.split('/').collect();
+    let same = dir.iter().zip(&t[..t.len() - 1]).take_while(|(a, b)| a.to_lowercase() == b.to_lowercase()).count();
+    let mut parts = vec![".."; dir.len() - same];
+    parts.extend(&t[same..]);
+    parts.join("/")
+}
+
+/// One link's source with its target swapped, keeps the alias, #heading and "title".
+fn retarget(src: &str, new: &str) -> String {
+    if let Some(inner) = src.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        let (target, alias) = inner.split_once('|').map_or((inner, String::new()), |(t, a)| (t, format!("|{a}")));
+        let frag = target.find('#').map_or("", |h| &target[h..]);
+        return format!("[[{new}{frag}{alias}]]");
+    }
+    let Some(open) = src.find("](") else { return src.to_string() };
+    let (head, dest) = (&src[..open + 2], &src[open + 2..src.len() - 1]);
+    let (old, tail) = match dest.strip_prefix('<') {
+        Some(r) => r.split_once('>').unwrap_or((r, "")),
+        None => dest.split_at(dest.find(char::is_whitespace).unwrap_or(dest.len())),
+    };
+    let suffix = old.find(['#', '?']).map_or("", |k| &old[k..]);
+    if new.contains(' ') { format!("{head}<{new}{suffix}>{tail})") } else { format!("{head}{new}{suffix}{tail})") }
+}
+
+/// To the recycle bin, so a wrong delete can be undone.
+pub fn recycle(p: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::*;
+    let from: Vec<u16> = p.as_os_str().encode_wide().chain([0, 0]).collect(); // double null: it is a list
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+    match unsafe { SHFileOperationW(&mut op) } {
+        0 if !p.exists() => Ok(()),
+        code => Err(format!("could not delete {} (error {code})", p.display())),
     }
 }
 
@@ -498,6 +617,38 @@ mod tests {
         assert_eq!(v.path_for(&key(0, "sub/b.md")).unwrap(), d.join("sub").join("b.md"));
         assert_eq!(v.path_for(&key(0, "docs/nope.md")).unwrap(), d.join("docs").join("nope.md"));
         assert!(v.path_for(&key(0, "a:b.md")).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn move_updates_links() {
+        let d = temp_dir("move");
+        fs::create_dir_all(d.join("docs")).unwrap();
+        fs::write(d.join("a.md"), "[[Old]] [[old#h|x]] [o](docs/old.md#top \"t\") [[other]]\n```\n[[old]]\n```\n").unwrap();
+        fs::write(d.join("docs/old.md"), "[up](../a.md) [[a]] [n](next.md)\r\n").unwrap();
+        fs::write(d.join("docs/next.md"), "[back](old.md)").unwrap();
+        let read = |p: &str| fs::read_to_string(d.join(p)).unwrap();
+
+        // rename in place
+        assert_eq!(one(&d).move_note(&key(0, "docs/old.md"), "docs/new name.md"), Ok(None));
+        assert_eq!(read("a.md"), "[[new name]] [[new name#h|x]] [o](<docs/new name.md#top> \"t\") [[other]]\n```\n[[old]]\n```\n");
+        assert_eq!(read("docs/next.md"), "[back](<new name.md>)");
+        assert_eq!(read("docs/new name.md"), "[up](../a.md) [[a]] [n](next.md)\r\n", "own links still fit, CRLF kept");
+
+        // to another directory: links to it and its own relative links both change
+        assert_eq!(one(&d).move_note(&key(0, "docs/new name.md"), "deep/er/new name.md"), Ok(None));
+        assert_eq!(read("a.md").lines().next().unwrap(), "[[new name]] [[new name#h|x]] [o](<deep/er/new name.md#top> \"t\") [[other]]");
+        assert_eq!(read("docs/next.md"), "[back](<../deep/er/new name.md>)");
+        assert_eq!(read("deep/er/new name.md"), "[up](../../a.md) [[a]] [n](../../docs/next.md)\r\n");
+
+        let v = one(&d);
+        assert!(v.move_note(&key(0, "a.md"), "docs/next.md").is_err(), "never overwrites");
+        assert!(v.move_note(&key(0, "a.md"), "b:c.md").is_err());
+        assert!(v.move_note(&key(0, "other.md"), "x.md").is_err(), "a ghost has no file");
+        assert_eq!(v.move_note(&key(0, "a.md"), "A.md"), Ok(None), "case-only rename");
+        assert!(d.join("a.md").exists() && read("docs/next.md").contains("deep/er"));
+        assert_eq!(relative("x/y/a.md", "x/b.md"), "../b.md");
+        assert_eq!(relative("a.md", "x/b.md"), "x/b.md");
         fs::remove_dir_all(&d).unwrap();
     }
 

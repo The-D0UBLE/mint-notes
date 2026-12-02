@@ -1,5 +1,5 @@
 use crate::vault::{Key as NoteKey, Link, Vault, is_fence, link_at, links_in, parse_links, preview_markdown};
-use crate::{App, Palette, graph};
+use crate::{App, Ask, AskKind, Menu, Palette, graph};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Margin, Modifiers, Pos2, RichText,
     ScrollArea, Sense, Shadow, Stroke, TextEdit, Ui, text::LayoutJob, vec2,
@@ -33,6 +33,7 @@ fn folder_color(f: usize) -> Color32 {
 
 const EDITOR: &str = "editor";
 const PALETTE: &str = "palette-input";
+const ASK: &str = "ask-input";
 
 pub fn clear_color(opaque: bool) -> [f32; 4] {
     let a = if opaque { 255 } else { BG_ALPHA };
@@ -146,6 +147,7 @@ impl App {
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.graph(ui));
         self.palette(&ctx);
+        self.ask(&ctx);
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
@@ -156,7 +158,9 @@ impl App {
                     .and_then(|s| s.cursor.char_range())
                     .is_some_and(|r| r.primary.index != r.secondary.index)
         };
-        let copies = if self.palette.is_some() {
+        let copies = if self.ask.is_some() {
+            selected(Id::unique(ASK))
+        } else if self.palette.is_some() {
             selected(Id::unique(PALETTE))
         } else {
             !self.preview && !self.full_graph && selected(Id::unique(EDITOR))
@@ -171,6 +175,9 @@ impl App {
             self.save();
             crate::swap::restore();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.ask.is_some() {
             return;
         }
         let (preview, find, new, graph, back, follow) = ctx.input_mut(|i| {
@@ -197,6 +204,11 @@ impl App {
         }
         if graph {
             self.full_graph = !self.full_graph;
+        }
+        // plain r only when nothing is being typed in, ctrl+r always
+        let plain_r = !ctx.text_edit_focused() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R));
+        if plain_r || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+            self.refresh();
         }
         if back {
             self.back();
@@ -243,7 +255,7 @@ impl App {
                 ui.label(small(text, YELLOW)).on_hover_text(&self.warn);
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let hints = "ctrl+p find  ctrl+n new  ctrl+shift+v preview  ctrl+enter follow  alt+← back  ctrl+g graph  ctrl+c quit";
+                let hints = "ctrl+p find  ctrl+n new  ctrl+shift+v preview  ctrl+enter follow  alt+← back  ctrl+g graph  r refresh graph  ctrl+c quit";
                 ui.label(small(hints.into(), DIM));
             });
         });
@@ -406,8 +418,11 @@ impl App {
 
         let mut open = None;
         if resp.drag_started() {
-            self.drag = Some(hovered);
-            l.fixed = hovered;
+            // left drags a note around (springy), right picks it up to drop it on a folder
+            let carry = resp.drag_started_by(egui::PointerButton::Secondary);
+            self.drag = Some(hovered.filter(|_| carry || resp.drag_started_by(egui::PointerButton::Primary)));
+            self.carry = hovered.filter(|_| carry).map(|i| l.pos[i]);
+            l.fixed = self.drag.flatten().filter(|_| !carry);
         }
         if resp.dragged() {
             match self.drag {
@@ -415,7 +430,9 @@ impl App {
                     if let Some(p) = resp.interact_pointer_pos() {
                         let w = world(p);
                         l.pos[i] = [w.x, w.y];
-                        l.reheat(0.3);
+                        if self.carry.is_none() {
+                            l.reheat(0.3);
+                        }
                     }
                 }
                 _ => {
@@ -424,7 +441,16 @@ impl App {
                 }
             }
         }
+        let mut dropped = None;
         if resp.drag_stopped() {
+            if let (Some(Some(i)), Some(home)) = (self.drag, self.carry.take()) {
+                // back home first, so the bubbles are the ones it was dropped on
+                if let Some(p) = resp.interact_pointer_pos().or(pointer) {
+                    let w = world(p);
+                    dropped = Some((i, [w.x, w.y]));
+                }
+                l.pos[i] = home;
+            }
             self.drag = None;
             l.fixed = None;
         }
@@ -432,6 +458,34 @@ impl App {
             && let Some(i) = hovered
         {
             open = Some(v.notes[i].key());
+        }
+        // folder under a graph spot, the nearest web outside every bubble
+        let spot = |p: [f32; 2]| match l.dir_at(p) {
+            Some(d) => (l.dirs[d].web, l.path(d)),
+            None => (l.nearest_web(p), String::new()),
+        };
+        let click = resp.interact_pointer_pos().or(pointer).map(|p| {
+            let w = world(p);
+            [w.x, w.y]
+        });
+        let mut ask = None;
+        if let Some(at) = click {
+            if resp.secondary_clicked() {
+                let (web, dir) = spot(at);
+                self.menu = Some(Menu { note: hovered.map(|i| v.notes[i].key()), web, dir, at });
+            }
+            if resp.double_clicked() && hovered.is_none() {
+                ask = Some(Ask { kind: AskKind::NewNote, key: spot(at), input: String::new(), at });
+            }
+        }
+        // dropped on another folder of its own web: ask before moving the file
+        if let Some((i, at)) = dropped
+            && !v.notes[i].ghost()
+            && let Some(d) = l.dir_at(at)
+            && d != l.dir[i]
+            && l.dirs[d].web == l.group[i]
+        {
+            ask = Some(Ask { kind: AskKind::Drop, key: v.notes[i].key(), input: l.path(d), at });
         }
 
         let cur = v.find(&self.key);
@@ -546,6 +600,75 @@ impl App {
 
         if let Some(key) = open {
             self.go(key, true);
+        }
+        if let Some(m) = &self.menu {
+            let v = &self.vault;
+            resp.context_menu(|ui| {
+                let label = &v.folders[m.web].label;
+                let place = if m.dir.is_empty() { label.clone() } else { format!("{label}/{}", m.dir) };
+                let dim = |s: String| RichText::new(s).small().color(DIM);
+                let mut item = |ui: &mut Ui, text: &str, kind: AskKind, key: NoteKey, input: String| {
+                    if ui.button(text).clicked() {
+                        ask = Some(Ask { kind, key, input, at: m.at });
+                        ui.close();
+                    }
+                };
+                match &m.note {
+                    Some(k) if v.find(k).is_some_and(|i| !v.notes[i].ghost()) => {
+                        let (dir, file) = k.1.rsplit_once('/').unwrap_or(("", &k.1));
+                        ui.label(dim(k.1.clone()));
+                        item(ui, "rename", AskKind::Rename, k.clone(), file.strip_suffix(".md").unwrap_or(file).to_string());
+                        item(ui, "move to folder", AskKind::MoveTo, k.clone(), dir.to_string());
+                        item(ui, "delete", AskKind::Delete, k.clone(), String::new());
+                    }
+                    Some(_) => {
+                        ui.label(dim("no file yet, open it and type".into()));
+                    }
+                    None => {
+                        ui.label(dim(place));
+                        item(ui, "new note here", AskKind::NewNote, (m.web, m.dir.clone()), String::new());
+                        item(ui, "new folder here", AskKind::NewFolder, (m.web, m.dir.clone()), String::new());
+                    }
+                }
+            });
+        }
+        if ask.is_some() {
+            self.ask = ask;
+        }
+    }
+
+    /// Name prompt or yes/no for what the graph menu, a double click or a drop asked for.
+    fn ask(&mut self, ctx: &egui::Context) {
+        let Some(mut a) = self.ask.take() else { return };
+        let (esc, enter) =
+            ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Escape), i.consume_key(Modifiers::NONE, Key::Enter)));
+        if enter {
+            return self.answer(a);
+        }
+        let label = self.vault.folders[a.key.0].label.clone();
+        let at = |p: &str| if p.is_empty() { label.clone() } else { format!("{label}/{p}") };
+        let (title, typed) = match a.kind {
+            AskKind::NewNote => (format!("new note in {}", at(&a.key.1)), true),
+            AskKind::NewFolder => (format!("new folder in {} · starts with a note of the same name", at(&a.key.1)), true),
+            AskKind::Rename => (format!("rename {} · links to it follow", at(&a.key.1)), true),
+            AskKind::MoveTo => (format!("move {} to folder · empty = top of {label}", at(&a.key.1)), true),
+            AskKind::Drop => (format!("move {} to {}?", at(&a.key.1), at(&a.input)), false),
+            AskKind::Delete => (format!("delete {}? it goes to the recycle bin", at(&a.key.1)), false),
+        };
+        let frame = Frame::new().fill(BG).stroke(Stroke::new(1.0, ACCENT)).corner_radius(8).inner_margin(14);
+        let modal = egui::Modal::new(Id::unique("ask")).frame(frame).backdrop_color(Color32::from_black_alpha(110)).show(ctx, |ui| {
+            ui.set_width(520.0);
+            if typed {
+                ui.label(RichText::new(title).small().color(DIM));
+                ui.add(TextEdit::singleline(&mut a.input).id(Id::unique(ASK)).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)))
+                    .request_focus();
+            } else {
+                ui.label(RichText::new(title).color(FG));
+                ui.label(RichText::new("enter: yes   esc: no").small().color(DIM));
+            }
+        });
+        if !esc && !modal.should_close() {
+            self.ask = Some(a);
         }
     }
 
