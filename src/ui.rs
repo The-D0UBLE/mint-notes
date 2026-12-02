@@ -63,7 +63,54 @@ pub fn acrylic(hwnd: isize) -> bool {
     set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW as u32)
 }
 
+/// Svg files go through `plain_svg` on their way to the renderer.
+#[derive(Default)]
+struct SvgFiles(std::sync::Mutex<std::collections::HashMap<String, Arc<[u8]>>>);
+
+impl egui::load::BytesLoader for SvgFiles {
+    fn id(&self) -> &str {
+        "notes::SvgFiles"
+    }
+
+    fn load(&self, _: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
+        use egui::load::{Bytes, BytesPoll, LoadError};
+        let Some(path) = uri.strip_prefix("file:///").filter(|_| egui::load::has_extension(uri, "svg")) else {
+            return Err(LoadError::NotSupported); // the stock file loader takes it
+        };
+        let mut cache = self.0.lock().unwrap();
+        let bytes = match cache.get(uri) {
+            Some(b) => b.clone(),
+            None => {
+                // TODO: only %20 is decoded, other escapes in a path are not
+                let raw = std::fs::read(path.replace("%20", " ")).map_err(|e| LoadError::Loading(e.to_string()))?;
+                let b: Arc<[u8]> = crate::vault::plain_svg(&String::from_utf8_lossy(&raw)).into_bytes().into();
+                cache.insert(uri.to_string(), b.clone());
+                b
+            }
+        };
+        Ok(BytesPoll::Ready { size: None, bytes: Bytes::Shared(bytes), mime: Some("image/svg+xml".into()) })
+    }
+
+    fn forget(&self, uri: &str) {
+        self.0.lock().unwrap().remove(uri);
+    }
+
+    fn forget_all(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    fn byte_size(&self) -> usize {
+        self.0.lock().unwrap().values().map(|b| b.len()).sum()
+    }
+}
+
+pub fn install_loaders(ctx: &egui::Context) {
+    egui_extras::install_image_loaders(ctx);
+    ctx.add_bytes_loader(Arc::new(SvgFiles::default())); // added last, asked first
+}
+
 pub fn setup(ctx: &egui::Context) {
+    install_loaders(ctx);
     let mut fonts = egui::FontDefinitions::empty();
     let jbm = egui::FontData::from_static(include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf"));
     fonts.font_data.insert("jbm".into(), Arc::new(jbm));
@@ -128,7 +175,8 @@ impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.keys(&ctx);
-        if self.layout.moving() {
+        // the idle sway rests while the window is in the background
+        if self.layout.moving() || self.forces.drift > 0.0 && self.focused {
             self.layout.step();
             ctx.request_repaint();
         }
@@ -355,7 +403,11 @@ impl App {
             self.md_cache.add_link_hook(format!("note:{k}"));
         }
         ScrollArea::vertical().id_salt("preview").auto_shrink(false).show(ui, |ui| {
-            egui_commonmark::CommonMarkViewer::new().show(ui, &mut self.md_cache, &md);
+            // pictures are looked up next to the note
+            let dir = self.path.as_deref().and_then(|p| p.parent()).map_or(String::new(), |d| format!("{}/", d.display()));
+            egui_commonmark::CommonMarkViewer::new()
+                .default_implicit_uri_scheme(format!("file:///{dir}"))
+                .show(ui, &mut self.md_cache, &md);
         });
         let clicked = (0..targets.len()).find(|k| self.md_cache.get_link_hook(&format!("note:{k}")) == Some(true));
         if let Some(k) = clicked {
@@ -597,6 +649,26 @@ impl App {
         let real = v.notes.iter().filter(|n| !n.ghost()).count();
         let head = format!("graph · {real} notes · {} links", l.edges.len());
         painter.text(rect.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, head, FontId::monospace(11.0), DIM);
+
+        // the forces, like Foam's graph settings
+        let mut f = self.forces;
+        egui::Area::new(Id::unique("forces")).pivot(Align2::RIGHT_TOP).fixed_pos(rect.right_top() + vec2(-10.0, 8.0)).show(ui.ctx(), |ui| {
+            Frame::new().fill(BG.gamma_multiply(0.85)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                ui.collapsing(RichText::new("forces").small().color(DIM), |ui| {
+                    ui.spacing_mut().slider_width = 130.0;
+                    ui.add(egui::Slider::new(&mut f.link, 20.0..=200.0).text("link distance"));
+                    ui.add(egui::Slider::new(&mut f.repel, 40.0..=600.0).text("repel"));
+                    ui.add(egui::Slider::new(&mut f.gravity, 0.01..=0.2).logarithmic(true).text("pull together"));
+                    ui.add(egui::Slider::new(&mut f.drift, 0.0..=5.0).text("idle movement"));
+                    if ui.small_button("reset").clicked() {
+                        f = graph::Forces::default();
+                    }
+                });
+            });
+        });
+        if f != self.forces {
+            self.set_forces(f);
+        }
 
         if let Some(key) = open {
             self.go(key, true);

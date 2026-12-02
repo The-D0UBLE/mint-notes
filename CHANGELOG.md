@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.0 - 2026-12-02
+
+- the preview shows pictures: png, jpg, gif, bmp, webp and svg, as `![](pic.png)` or `![[pic.png]]`, looked up next to the note
+- draw.io svgs (`.drawio.svg`) show with their labels
+- the graph sways a little when idle
+- `forces` panel in the graph corner with sliders for link distance, repel, pull together and idle movement, remembered in `%APPDATA%
+otes\graph.txt`
+
 ## 0.2.0 - 2026-12-02
 
 - double click empty space in the graph for a new note in that folder

@@ -13,7 +13,45 @@ pub struct Dir {
     centre: [f32; 2],
 }
 
+/// What the graph sliders set.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Forces {
+    /// Resting length of a link.
+    pub link: f32,
+    pub repel: f32,
+    /// Pull towards the middle of the folder.
+    pub gravity: f32,
+    /// Idle sway, 0 = stand still once settled.
+    pub drift: f32,
+}
+
+impl Default for Forces {
+    fn default() -> Forces {
+        Forces { link: 60.0, repel: 180.0, gravity: 0.04, drift: 1.0 }
+    }
+}
+
+impl Forces {
+    /// Four numbers on a line, as `line` writes them.
+    pub fn parse(s: &str) -> Option<Forces> {
+        let v: Vec<f32> = s.split_whitespace().map_while(|x| x.parse().ok()).filter(|x: &f32| x.is_finite()).collect();
+        (v.len() == 4).then(|| Forces {
+            link: v[0].clamp(20.0, 200.0),
+            repel: v[1].clamp(40.0, 600.0),
+            gravity: v[2].clamp(0.01, 0.2),
+            drift: v[3].clamp(0.0, 5.0),
+        })
+    }
+
+    pub fn line(&self) -> String {
+        format!("{} {} {} {}", self.link, self.repel, self.gravity, self.drift)
+    }
+}
+
 pub struct Layout {
+    pub f: Forces,
+    /// Clock of the idle sway, in steps.
+    t: f32,
     pub pos: Vec<[f32; 2]>,
     vel: Vec<[f32; 2]>,
     pub edges: Vec<(usize, usize)>,
@@ -33,9 +71,8 @@ pub struct Layout {
 
 const ALPHA_MIN: f32 = 0.002;
 const ALPHA_DECAY: f32 = 0.0228; // d3 default: cools from 1 to ALPHA_MIN in ~300 steps
-const LINK_DIST: f32 = 60.0;
-const REPEL: f32 = 180.0;
-const GRAVITY: f32 = 0.04;
+/// With idle sway on, the forces never cool below this, so the notes hold their shape.
+const ALPHA_IDLE: f32 = 0.05;
 const FRICTION: f32 = 0.4;
 /// Leaf directory padding, plus PAD_STEP per nesting level below it.
 const PAD: f32 = 22.0;
@@ -44,8 +81,9 @@ const GAP_DIR: f32 = 14.0;
 const GAP_WEB: f32 = 50.0;
 
 // where gravity and repulsion balance out
-fn spread(n: usize) -> f32 {
-    (REPEL * n.saturating_sub(1) as f32 / GRAVITY).sqrt() + 12.0
+fn spread(n: usize, f: Forces) -> f32 {
+    // long links stretch a clump past that
+    (f.repel * n.saturating_sub(1) as f32 / f.gravity).sqrt() * (f.link / 60.0).max(1.0) + 12.0
 }
 
 // biggest first, each on the first sunflower spiral point with room
@@ -73,6 +111,10 @@ fn pack(h: &[[f32; 2]], gap: f32) -> (Vec<[f32; 2]>, [f32; 2]) {
 
 impl Layout {
     pub fn new(nodes: Vec<(usize, String)>, edges: Vec<(usize, usize)>) -> Layout {
+        Layout::with(nodes, edges, Forces::default())
+    }
+
+    pub fn with(nodes: Vec<(usize, String)>, edges: Vec<(usize, usize)>, f: Forces) -> Layout {
         let n = nodes.len();
         // every dir and its ancestors, case-insensitive, so a prefix sorts first
         let mut names: BTreeMap<(usize, String), String> = BTreeMap::new();
@@ -120,7 +162,7 @@ impl Layout {
             let mut r: Vec<[f32; 2]> = kids[d].iter().map(|&k| reach[k]).collect();
             let has_own = !members[d].is_empty();
             if has_own {
-                r.push([spread(members[d].len()); 2]);
+                r.push([spread(members[d].len(), f); 2]);
             }
             let (p, out) = pack(&r, GAP_DIR);
             for (&k, &o) in kids[d].iter().zip(&p) {
@@ -164,7 +206,7 @@ impl Layout {
             deg[b] += 1;
         }
         let group = nodes.iter().map(|&(w, _)| w).collect();
-        Layout { pos, vel: vec![[0.0; 2]; n], edges, deg, alpha: 1.0, fixed: None, group, dir, dirs, members, centre, half }
+        Layout { f, t: 0.0, pos, vel: vec![[0.0; 2]; n], edges, deg, alpha: 1.0, fixed: None, group, dir, dirs, members, centre, half }
     }
 
     pub fn moving(&self) -> bool {
@@ -178,6 +220,7 @@ impl Layout {
     // new nodes start next to a neighbour that already has a spot
     pub fn carry(&mut self, old: &Layout, old_of: impl Fn(usize) -> Option<usize>) {
         let map: Vec<Option<usize>> = (0..self.pos.len()).map(old_of).collect();
+        self.t = old.t;
         for (i, m) in map.iter().enumerate() {
             if let Some(j) = *m {
                 self.pos[i] = old.pos[j];
@@ -207,7 +250,10 @@ impl Layout {
 
     pub fn step(&mut self) {
         let n = self.pos.len();
-        let a = self.alpha;
+        let f = self.f;
+        let sway = f.drift > 0.0 && self.fixed.is_none();
+        let a = if sway { self.alpha.max(ALPHA_IDLE) } else { self.alpha };
+        self.t += 0.012;
         // TODO: O(n^2) repulsion, but never across directories. fine for a couple thousand notes
         // (step_cost), Barnes-Hut if it gets slow
         for m in &self.members {
@@ -217,7 +263,7 @@ impl Layout {
                     if dx.abs() + dy.abs() < 1e-6 {
                         (dx, dy) = (0.01 * (j - i) as f32, 0.01);
                     }
-                    let w = REPEL * a / (dx * dx + dy * dy).max(1.0);
+                    let w = f.repel * a / (dx * dx + dy * dy).max(1.0);
                     self.vel[i][0] -= dx * w;
                     self.vel[i][1] -= dy * w;
                     self.vel[j][0] += dx * w;
@@ -231,7 +277,7 @@ impl Layout {
             let dy = self.pos[t][1] + self.vel[t][1] - self.pos[s][1] - self.vel[s][1];
             let l = (dx * dx + dy * dy).sqrt().max(1e-3);
             let (ds, dt) = (self.deg[s] as f32, self.deg[t] as f32);
-            let k = (l - LINK_DIST) / l * a / ds.min(dt);
+            let k = (l - f.link) / l * a / ds.min(dt);
             let bias = ds / (ds + dt);
             self.vel[t][0] -= dx * k * bias;
             self.vel[t][1] -= dy * k * bias;
@@ -244,8 +290,12 @@ impl Layout {
                 continue;
             }
             let c = self.dirs[self.dir[i]].centre;
+            // every note on its own slow loop
+            let (t, k) = (self.t, i as f32);
+            let push = if sway { [(t + k * 2.4).sin(), (t * 0.8 + k * 1.3).cos()] } else { [0.0; 2] };
             for d in 0..2 {
-                self.vel[i][d] = (self.vel[i][d] - (self.pos[i][d] - c[d]) * GRAVITY * a) * (1.0 - FRICTION);
+                self.vel[i][d] += push[d] * 0.04 * f.drift;
+                self.vel[i][d] = (self.vel[i][d] - (self.pos[i][d] - c[d]) * f.gravity * a) * (1.0 - FRICTION);
                 self.pos[i][d] += self.vel[i][d];
             }
         }
@@ -366,6 +416,7 @@ mod tests {
     }
 
     fn settle(l: &mut Layout) -> usize {
+        l.f.drift = 0.0;
         (0..2000).take_while(|_| {
             l.step();
             l.moving()
@@ -391,7 +442,7 @@ mod tests {
         assert!(l.pos.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
         for &(a, b) in &l.edges {
             let d = dist(l.pos[a], l.pos[b]);
-            assert!(d < 2.5 * LINK_DIST, "edge {a}-{b} is {d} long");
+            assert!(d < 2.5 * l.f.link, "edge {a}-{b} is {d} long");
         }
         let mut again = Layout::new(flat(8), ring());
         settle(&mut again);
@@ -416,7 +467,7 @@ mod tests {
         for d in 0..l.dirs.len() {
             let c = l.dirs[d].centre;
             let far = l.members[d].iter().map(|&i| dist(l.pos[i], c)).fold(0.0, f32::max);
-            let est = spread(l.members[d].len());
+            let est = spread(l.members[d].len(), l.f);
             println!("dir {}: {} nodes, spread {far:.0}, estimate {est:.0}", l.dirs[d].name, l.members[d].len());
             assert!(far <= est, "dir {d} spreads past its estimate");
         }
@@ -476,6 +527,28 @@ mod tests {
         assert_eq!(l.dir_at(l.pos[0]), Some(root));
         assert_eq!(l.dir_at([1e6, 1e6]), None);
         assert_eq!(l.nearest_web(l.pos[12]), 1);
+    }
+
+    #[test]
+    fn idle_sway_stays_close() {
+        let mut l = Layout::new(flat(8), ring());
+        settle(&mut l);
+        // the layout freezes a bit early, with sway on it first finishes settling
+        l.f.drift = 1e-6;
+        (0..3000).for_each(|_| l.step());
+        let home = l.pos.clone();
+        l.f.drift = 1.0;
+        let mut far = 0.0f32;
+        for _ in 0..1500 {
+            l.step();
+            far = far.max((0..8).map(|i| dist(l.pos[i], home[i])).fold(0.0, f32::max));
+        }
+        println!("sway reaches {far:.1}");
+        assert!(far > 0.5, "nothing moves");
+        assert!(far < 20.0, "sway wanders off: {far}");
+        assert!(!l.moving(), "sway alone does not count as settling");
+        assert_eq!(Forces::parse(&l.f.line()), Some(l.f));
+        assert_eq!(Forces::parse("1 2"), None);
     }
 
     #[test]

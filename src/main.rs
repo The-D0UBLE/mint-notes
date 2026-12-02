@@ -6,7 +6,7 @@ mod ui;
 mod vault;
 
 use eframe::egui;
-use graph::Layout;
+use graph::{Forces, Layout};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,6 +53,7 @@ fn same(a: &Key, b: &Key) -> bool {
 pub struct App {
     pub vault: Vault,
     pub layout: Layout,
+    pub forces: Forces,
     /// May have no file yet (ghost or fresh name).
     pub key: Key,
     /// None when the name can't be a file or the file is read-only.
@@ -101,7 +102,8 @@ impl App {
         }
         let several = vault.folders.len() > 1;
         let mut app = App {
-            layout: layout_for(&vault),
+            layout: layout_for(&vault, Forces::default()),
+            forces: Forces::default(),
             vault,
             key: (0, String::new()),
             path: None,
@@ -209,7 +211,7 @@ impl App {
         let lkey = |n: &vault::Note| (n.folder, n.rel.to_lowercase());
         let old_index: HashMap<Key, usize> = old.notes.iter().enumerate().map(|(i, n)| (lkey(n), i)).collect();
         let v = Vault::scan(old.folders, old.notes);
-        let mut layout = layout_for(&v);
+        let mut layout = layout_for(&v, self.forces);
         layout.carry(&self.layout, |i| old_index.get(&lkey(&v.notes[i])).copied());
         self.vault = v;
         self.layout = layout;
@@ -243,9 +245,35 @@ impl App {
     /// Re-reads the folders and lays the graph out from scratch.
     pub fn refresh(&mut self) {
         self.rescan();
-        self.layout = layout_for(&self.vault);
+        self.layout = layout_for(&self.vault, self.forces);
         self.fit = self.vault.folders.len() > 1;
         self.follow = !self.fit;
+    }
+
+    fn apply(&mut self, f: Forces) {
+        let old = std::mem::replace(&mut self.forces, f);
+        self.layout.f = f;
+        if (old.link, old.repel, old.gravity) != (f.link, f.repel, f.gravity) {
+            // the bubbles are sized for the forces, so pack them again and let the notes walk over
+            let mut l = layout_for(&self.vault, f);
+            l.carry(&self.layout, Some);
+            l.reheat(0.5);
+            self.layout = l;
+        }
+    }
+
+    /// From the sliders: remembered for next time.
+    pub fn set_forces(&mut self, f: Forces) {
+        self.apply(f);
+        if let Some(p) = forces_file() {
+            let _ = p.parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| fs::write(p, f.line()));
+        }
+    }
+
+    fn load_forces(&mut self) {
+        if let Some(f) = forces_file().and_then(|p| fs::read_to_string(p).ok()).and_then(|s| Forces::parse(&s)) {
+            self.apply(f);
+        }
     }
 
     pub fn back(&mut self) {
@@ -387,6 +415,7 @@ impl App {
         let f = ctx.input(|i| i.focused);
         if f && !self.focused {
             self.rescan(); // pick up edits made in other editors
+            ctx.forget_all_images(); // and pictures that were redrawn
         }
         self.focused = f;
         if let Some(t) = self.rescan_at {
@@ -400,14 +429,18 @@ impl App {
     }
 }
 
-fn layout_for(v: &Vault) -> Layout {
+fn forces_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("notes").join("graph.txt"))
+}
+
+fn layout_for(v: &Vault, f: Forces) -> Layout {
     let mut edges: Vec<(usize, usize)> =
         v.notes.iter().enumerate().flat_map(|(i, n)| n.links.iter().map(move |&j| (i.min(j), i.max(j)))).collect();
     edges.sort_unstable();
     edges.dedup(); // one line per pair
     // a ghost sits in the directory its file would be created in
     let dir = |rel: &str| rel.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_string());
-    Layout::new(v.notes.iter().map(|n| (n.folder, dir(&n.rel))).collect(), edges)
+    Layout::with(v.notes.iter().map(|n| (n.folder, dir(&n.rel))).collect(), edges, f)
 }
 
 fn timestamp() -> String {
@@ -499,6 +532,7 @@ fn main() -> eframe::Result {
             let opaque = !own.is_some_and(ui::acrylic);
             ui::setup(&cc.egui_ctx);
             let mut app = App::new(dirs, home, warn, arg, opaque);
+            app.load_forces();
             if let (Some(own), Some(term)) = (own, terminal) {
                 swap::take_place(own, term);
                 app.swap = Some((own, term));

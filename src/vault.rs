@@ -91,6 +91,7 @@ one per line, optionally as `label = path`. Each shows as its own web.
 ## Keys
 
 - `Ctrl+Shift+V` toggle the rendered preview, where links are clickable
+  and pictures show (`![](pic.png)`, svg too)
 - `Ctrl+Enter` follow the link under the cursor, `Alt+Left` go back
 - `Ctrl+P` find a note, `Ctrl+N` new note
 - `Ctrl+G` graph full window; in the graph click a note to open it,
@@ -99,6 +100,8 @@ one per line, optionally as `label = path`. Each shows as its own web.
   for a new folder or to rename / move / delete a note, drag a note with
   the right button onto another folder to move it
 - `R` (click the graph first) or `Ctrl+R` lays the graph out again
+- `forces` in the corner of the graph: how far notes sit apart and how
+  much they sway when idle
 - `Ctrl+C` quit (with text selected in the editor it copies instead)
 ";
 
@@ -401,8 +404,13 @@ pub fn preview_markdown(text: &str, ghost: impl Fn(&Link) -> bool) -> String {
             let mut last = 0;
             for (link, shown, r) in links_in(line) {
                 out.push_str(&line[last..r.start]);
-                let shown = if ghost(&link) { format!("*{shown}*") } else { shown };
-                out.push_str(&format!("[{shown}](<note:{k}>)"));
+                let inner = line[r.clone()].trim_matches(['[', ']']).split('|').next().unwrap_or("");
+                if line[..r.start].ends_with('!') && is_picture(inner) {
+                    out.push_str(&format!("[](<{}>)", inner.trim())); // ![[pic.png]], the ! is already out
+                } else {
+                    let shown = if ghost(&link) { format!("*{shown}*") } else { shown };
+                    out.push_str(&format!("[{shown}](<note:{k}>)"));
+                }
                 k += 1;
                 last = r.end;
             }
@@ -412,6 +420,25 @@ pub fn preview_markdown(text: &str, ghost: impl Fn(&Link) -> bool) -> String {
         out.push_str(line);
     }
     out
+}
+
+/// draw.io keeps every label as html with a png of it as fallback. The svg renderer can't do html
+/// and shows nothing, so the html goes and the pngs show.
+pub fn plain_svg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = rest.find("<foreignObject") {
+        let Some(b) = rest[a..].find("</foreignObject>") else { break };
+        out.push_str(&rest[..a]);
+        rest = &rest[a + b + "</foreignObject>".len()..];
+    }
+    out.push_str(rest);
+    out.replace("Text is not SVG - cannot display", "")
+}
+
+fn is_picture(path: &str) -> bool {
+    let p = path.trim().to_lowercase();
+    ["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"].iter().any(|e| p.strip_suffix(e).is_some_and(|s| s.ends_with('.')))
 }
 
 pub fn template(name: &str) -> String {
@@ -581,6 +608,33 @@ mod tests {
         let t = "a [[Real|shown]] b [[gone]]\n```\n[[code]]\n```\n[[sub/x.md]] [doc](d.md)";
         let md = preview_markdown(t, |l| *l == wiki("gone"));
         assert_eq!(md, "a [shown](<note:0>) b [*gone*](<note:1>)\n```\n[[code]]\n```\n[sub/x.md](<note:2>) [doc](<note:3>)");
+    }
+
+    #[test]
+    fn pictures_load() {
+        assert_eq!(preview_markdown("![[img/a b.PNG|x]] ![c](c.svg) [[n.png]]", |_| false), "![](<img/a b.PNG>) ![c](c.svg) [n.png](<note:1>)");
+        // the way the preview asks for them: file:/// + the note's folder + the path in the note
+        let d = temp_dir("pictures");
+        fs::create_dir_all(d.join("img")).unwrap();
+        fs::write(d.join("img/a.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="red"/><text y="3">a</text></svg>"#).unwrap();
+        image::RgbaImage::new(3, 2).save(d.join("b.png")).unwrap();
+        let drawio = r#"<switch><foreignObject width="100%"><div xmlns="x">hi</div></foreignObject><image/></switch><text>Text is not SVG - cannot display</text>"#;
+        assert_eq!(plain_svg(drawio), "<switch><image/></switch><text></text>");
+        let ctx = eframe::egui::Context::default();
+        crate::ui::install_loaders(&ctx);
+        for (rel, size) in [("img/a.svg", [8, 4]), ("b.png", [3, 2])] {
+            let uri = format!("file:///{}/{rel}", d.display());
+            let got = (0..200).find_map(|_| match ctx.try_load_image(&uri, eframe::egui::SizeHint::Scale(1.0.into())) {
+                Ok(eframe::egui::load::ImagePoll::Ready { image }) => Some(image.size),
+                Ok(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+                Err(e) => panic!("{uri}: {e}"),
+            });
+            assert_eq!(got, Some(size), "{uri}");
+        }
+        fs::remove_dir_all(d).ok();
     }
 
     #[test]
